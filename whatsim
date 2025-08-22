@@ -1,0 +1,542 @@
+#!/usr/bin/env zsh
+
+# Function to print in color
+print_color() {
+    local color=$1
+    local text=$2
+    case $color in
+        "green") echo -e "\033[1;32m$text\033[0m" ;;
+        "red") echo -e "\033[1;31m$text\033[0m" ;;
+        "yellow") echo -e "\033[1;33m$text\033[0m" ;;
+        *) echo "$text" ;;
+    esac
+}
+
+# Function to extract value from exiftool output
+extract_value() {
+    local field="$1"
+    local value=$(echo "$exif_output" | grep "$field" | cut -d ':' -f 2- | sed 's/^ *//' | tr -d '\n')
+    echo "$value"
+}
+
+# Function to process a single file
+process_file() {
+    local image_file="$1"
+    local single_file="$2"
+    local update_flag="$3"
+    local verbose_flag="$4"
+    local exif_output=$(exiftool -FilmMode -DynamicRange -DynamicRangeSetting -DevelopmentDynamicRange -HighlightTone -ShadowTone -Saturation -Sharpness -Clarity -GrainEffectRoughness -GrainEffectSize -ColorChromeEffect -ColorChromeFXBlue -WhiteBalance -WhiteBalanceFineTune -Keywords "$image_file")
+
+    # Extract values from exiftool output
+    film_mode=$(extract_value "Film Mode")
+    dynamic_range=$(extract_value "Dynamic Range")
+    dynamic_range_setting=$(extract_value "Dynamic Range Setting")
+    development_dynamic_range=$(extract_value "Development Dynamic Range")
+    highlight_tone=$(extract_value "Highlight Tone")
+    shadow_tone=$(extract_value "Shadow Tone")
+    saturation=$(extract_value "Saturation")
+    sharpness=$(extract_value "Sharpness")
+    clarity=$(extract_value "Clarity")
+    grain_effect_roughness=$(extract_value "Grain Effect Roughness")
+    grain_effect_size=$(extract_value "Grain Effect Size")
+    color_chrome_effect=$(extract_value "Color Chrome Effect")
+    color_chrome_fx_blue=$(extract_value "Color Chrome FX Blue")
+    keywords=$(extract_value "Keywords")
+
+    # Extract White Balance Fine Tune first
+    white_balance_fine_tune=$(extract_value "White Balance Fine Tune")
+
+    # Now extract and clean up White Balance
+    white_balance=$(extract_value "White Balance")
+    if [[ -n "$white_balance_fine_tune" ]]; then
+        # Remove the fine tune information from the white balance string
+        white_balance=$(echo "$white_balance" | sed "s/$white_balance_fine_tune//")
+    fi
+
+    # Trim any trailing spaces or commas from white_balance
+    white_balance=$(echo "$white_balance" | sed 's/[, ]*$//')
+
+    # Trim any leading/trailing spaces from white_balance_fine_tune
+    white_balance_fine_tune=$(echo "$white_balance_fine_tune" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    # Debug output (only in verbose mode)
+    if [[ "$verbose_flag" == "true" ]]; then
+        echo "Extracted values from image:"
+        echo "  film_mode: \"$film_mode\""
+        echo "  dynamic_range: \"$dynamic_range\""
+        echo "  dynamic_range_setting: \"$dynamic_range_setting\""
+        echo "  development_dynamic_range: \"$development_dynamic_range\""
+        echo "  highlight_tone: \"$highlight_tone\""
+        echo "  shadow_tone: \"$shadow_tone\""
+        echo "  saturation: \"$saturation\""
+        echo "  sharpness: \"$sharpness\""
+        echo "  clarity: \"$clarity\""
+        echo "  grain_effect_roughness: \"$grain_effect_roughness\""
+        echo "  grain_effect_size: \"$grain_effect_size\""
+        echo "  color_chrome_effect: \"$color_chrome_effect\""
+        echo "  color_chrome_fx_blue: \"$color_chrome_fx_blue\""
+        echo "  white_balance: \"$white_balance\""
+        echo "  white_balance_fine_tune: \"$white_balance_fine_tune\""
+        echo "---"
+    fi
+
+    # Read YAML file and compare values
+    local match=false
+    local simulation_name=""
+    local best_match=""
+    local best_match_score=0
+    local current_score=0
+    local skip_current_simulation=false
+    local best_match_details=""
+    local current_match_details=""
+    
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "- name:"* ]]; then
+            # If we've completed a simulation block and found a match
+            if [[ "$match" == true ]]; then
+                print_color "green" "${image_file##*/}: $simulation_name"
+                if [[ "$update_flag" == "true" ]]; then
+                    update_keywords "$image_file" "$simulation_name" "$keywords"
+                fi
+                return
+            # If we've completed a simulation block and have partial match
+            elif [[ "$current_score" -gt 0 && "$current_score" -gt "$best_match_score" ]]; then
+                best_match="$simulation_name"
+                best_match_score="$current_score"
+                best_match_details="$current_simulation_details"
+            fi
+            
+            # Start a new simulation block
+            simulation_name=$(echo "$line" | cut -d ':' -f 2- | sed 's/^ *//')
+            match=true  # Start optimistic, will be set to false if any critical field doesn't match
+            current_score=0
+            total_fields=0
+            skip_current_simulation=false
+            current_match_details=""
+            current_simulation_details=""
+        elif [[ "$line" == "  "* ]]; then
+            # Skip processing if we already know this simulation doesn't match
+            if [[ "$skip_current_simulation" == true ]]; then
+                continue
+            fi
+            
+            key=$(echo "$line" | cut -d ':' -f 1 | sed 's/^ *//;s/ *$//')
+            value=$(echo "$line" | cut -d ':' -f 2- | sed 's/^ *//;s/^"//;s/"$//')
+            
+            # Skip empty values in YAML
+            if [[ -z "$value" ]]; then
+                continue
+            fi
+            
+            # Increment total field count
+            ((total_fields++))
+            
+            # Variable to store the extracted value based on the key
+            local extracted_value=""
+            
+            case "$key" in
+                "film_mode") 
+                    extracted_value="$film_mode"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score+=3))  # Film mode is very important
+                    else
+                        match=false
+                        skip_current_simulation=true
+                        # Film mode mismatch is critical - skip to next simulation
+                        if [[ "$verbose_flag" == "true" ]]; then
+                            echo "  $key: Critical mismatch - Expected: '$value', Got: '$extracted_value'"
+                        fi
+                    fi
+                    ;;
+                "dynamic_range") 
+                    extracted_value="$dynamic_range"
+                    if [[ "$value" == "$extracted_value" || "$value" == *"$extracted_value"* ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "dynamic_range_setting") 
+                    extracted_value="$dynamic_range_setting"
+                    if [[ "$value" == "$extracted_value" || -z "$value" || -z "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "development_dynamic_range") 
+                    extracted_value="$development_dynamic_range"
+                    if [[ "$value" == "$extracted_value" || -z "$value" || -z "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "highlight_tone") 
+                    extracted_value="$highlight_tone"
+                    # Extract just the numeric part for comparison
+                    local extracted_num=$(echo "$extracted_value" | grep -o '[+-][0-9.]*' | head -1)
+                    local value_num=$(echo "$value" | grep -o '[+-][0-9.]*' | head -1)
+                    if [[ "$value" == "$extracted_value" || "$extracted_num" == "$value_num" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "shadow_tone") 
+                    extracted_value="$shadow_tone"
+                    # Extract just the numeric part for comparison
+                    local extracted_num=$(echo "$extracted_value" | grep -o '[+-][0-9.]*' | head -1)
+                    local value_num=$(echo "$value" | grep -o '[+-][0-9.]*' | head -1)
+                    if [[ "$value" == "$extracted_value" || "$extracted_num" == "$value_num" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "saturation") 
+                    extracted_value="$saturation"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "sharpness") 
+                    extracted_value="$sharpness"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "clarity") 
+                    extracted_value="$clarity"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "grain_effect_roughness") 
+                    extracted_value="$grain_effect_roughness"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "grain_effect_size") 
+                    extracted_value="$grain_effect_size"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "color_chrome_effect") 
+                    extracted_value="$color_chrome_effect"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "color_chrome_fx_blue") 
+                    extracted_value="$color_chrome_fx_blue"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "white_balance") 
+                    extracted_value="$white_balance"
+                    if [[ "$value" == "$extracted_value" || "$value" == *"$extracted_value"* ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+                "white_balance_fine_tune") 
+                    extracted_value="$white_balance_fine_tune"
+                    if [[ "$value" == "$extracted_value" ]]; then
+                        ((current_score++))
+                    else
+                        match=false
+                    fi
+                    ;;
+            esac
+            
+            if [[ "$verbose_flag" == "true" && "$skip_current_simulation" == false ]]; then
+                # Check if this specific field matches
+                local field_matches=false
+                case "$key" in
+                    "film_mode") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "dynamic_range") 
+                        if [[ "$value" == "$extracted_value" || "$value" == *"$extracted_value"* ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "dynamic_range_setting") 
+                        if [[ "$value" == "$extracted_value" || -z "$value" || -z "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "development_dynamic_range") 
+                        if [[ "$value" == "$extracted_value" || -z "$value" || -z "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "highlight_tone") 
+                        local extracted_num=$(echo "$extracted_value" | grep -o '[+-][0-9.]*' | head -1)
+                        local value_num=$(echo "$value" | grep -o '[+-][0-9.]*' | head -1)
+                        if [[ "$value" == "$extracted_value" || "$extracted_num" == "$value_num" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "shadow_tone") 
+                        local extracted_num=$(echo "$extracted_value" | grep -o '[+-][0-9.]*' | head -1)
+                        local value_num=$(echo "$value" | grep -o '[+-][0-9.]*' | head -1)
+                        if [[ "$value" == "$extracted_value" || "$extracted_num" == "$value_num" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "saturation") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "sharpness") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "clarity") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "grain_effect_roughness") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "grain_effect_size") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "color_chrome_effect") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "color_chrome_fx_blue") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "white_balance") 
+                        if [[ "$value" == "$extracted_value" || "$value" == *"$extracted_value"* ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                    "white_balance_fine_tune") 
+                        if [[ "$value" == "$extracted_value" ]]; then
+                            field_matches=true
+                        fi
+                        ;;
+                esac
+                
+                if [[ "$field_matches" == true ]]; then
+                    echo "  $key: Value matches"
+                    current_simulation_details="$current_simulation_details  $key: \"$extracted_value\" [MATCH]\n"
+                else
+                    echo "  $key: Value mismatch - Expected: '$value', Got: '$extracted_value'"
+                    current_simulation_details="$current_simulation_details  $key: \"$extracted_value\" [MISMATCH] (expected: \"$value\")\n"
+                fi
+            fi
+        elif [[ -z "$line" ]]; then
+            # End of a simulation block
+            if [[ "$match" == true ]]; then
+                print_color "green" "${image_file##*/}: $simulation_name"
+                if [[ "$update_flag" == "true" ]]; then
+                    update_keywords "$image_file" "$simulation_name" "$keywords"
+                fi
+                return
+            elif [[ "$current_score" -gt 0 && "$current_score" -gt "$best_match_score" ]]; then
+                best_match="$simulation_name"
+                best_match_score="$current_score"
+                best_match_details="$current_simulation_details"
+            fi
+            # Reset for next simulation block - but don't set match=true here
+            current_score=0
+            total_fields=0
+        fi
+    done < "$config_file"
+
+    # Check last simulation block
+    if [[ "$match" == true ]]; then
+        print_color "green" "${image_file##*/}: $simulation_name"
+        if [[ "$update_flag" == "true" ]]; then
+            update_keywords "$image_file" "$simulation_name" "$keywords"
+        fi
+    elif [[ "$best_match_score" -gt 0 ]]; then
+        # We found a partial match
+        print_color "yellow" "${image_file##*/}: Partial match: $best_match (Score: $best_match_score)"
+        
+        # Show comparison with best match in verbose mode
+        if [[ "$verbose_flag" == "true" ]]; then
+            echo ""
+            echo "Comparison with best match '$best_match':"
+            echo "Image settings vs. '$best_match' settings:"
+            # Process the comparison details with color coding
+            echo -e "$best_match_details" | while IFS= read -r detail_line; do
+                if echo "$detail_line" | grep -q "MISMATCH"; then
+                    print_color "red" "$detail_line"
+                elif echo "$detail_line" | grep -q "MATCH"; then
+                    print_color "green" "$detail_line"
+                else
+                    echo "$detail_line"
+                fi
+            done
+        fi
+        
+        if [[ "$update_flag" == "true" && "$best_match_score" -ge 10 ]]; then
+            # Only update if the match score is reasonably high
+            update_keywords "$image_file" "$best_match" "$keywords"
+        fi
+        
+        # Output the film simulation pattern for weak matches or in verbose mode
+        if [[ "$verbose_flag" == "true" || "$best_match_score" -lt 10 ]]; then
+            echo "Suggested film simulation data for film_simulations.yaml:"
+            echo "- name: Custom $film_mode $(date +%Y%m%d)"
+            echo "  film_mode: \"$film_mode\""
+            echo "  dynamic_range: \"$dynamic_range\""
+            echo "  dynamic_range_setting: \"$dynamic_range_setting\""
+            echo "  development_dynamic_range: \"$development_dynamic_range\""
+            echo "  highlight_tone: \"$highlight_tone\""
+            echo "  shadow_tone: \"$shadow_tone\""
+            echo "  saturation: \"$saturation\""
+            echo "  sharpness: \"$sharpness\""
+            echo "  clarity: \"$clarity\""
+            echo "  grain_effect_roughness: \"$grain_effect_roughness\""
+            echo "  grain_effect_size: \"$grain_effect_size\""
+            echo "  color_chrome_effect: \"$color_chrome_effect\""
+            echo "  color_chrome_fx_blue: \"$color_chrome_fx_blue\""
+            echo "  white_balance: \"$white_balance\""
+            echo "  white_balance_fine_tune: \"$white_balance_fine_tune\""
+            echo "You can add this to $config_file to save this simulation."
+        fi
+    else
+        print_color "red" "${image_file##*/}: Unknown Simulation"
+        echo "Film simulation data:"
+        echo "- name: Unknown Simulation"
+        echo "  film_mode: \"$film_mode\""
+        echo "  dynamic_range: \"$dynamic_range\""
+        echo "  dynamic_range_setting: \"$dynamic_range_setting\""
+        echo "  development_dynamic_range: \"$development_dynamic_range\""
+        echo "  highlight_tone: \"$highlight_tone\""
+        echo "  shadow_tone: \"$shadow_tone\""
+        echo "  saturation: \"$saturation\""
+        echo "  sharpness: \"$sharpness\""
+        echo "  clarity: \"$clarity\""
+        echo "  grain_effect_roughness: \"$grain_effect_roughness\""
+        echo "  grain_effect_size: \"$grain_effect_size\""
+        echo "  color_chrome_effect: \"$color_chrome_effect\""
+        echo "  color_chrome_fx_blue: \"$color_chrome_fx_blue\""
+        echo "  white_balance: \"$white_balance\""
+        echo "  white_balance_fine_tune: \"$white_balance_fine_tune\""
+        echo "You can add this to $config_file to save this simulation."
+    fi
+}
+
+# Function to update keywords
+update_keywords() {
+    local image_file="$1"
+    local simulation_name="$2"
+    local existing_keywords="$3"
+    local new_keyword="Fujifilm:$simulation_name"
+    
+    if [[ "$existing_keywords" != *"$new_keyword"* ]]; then
+        if [[ -z "$existing_keywords" ]]; then
+            exiftool -P -overwrite_original -Keywords="$new_keyword" "$image_file"
+        else
+            exiftool -P -overwrite_original -Keywords="$existing_keywords, $new_keyword" "$image_file"
+        fi
+        if [[ $? -eq 0 ]]; then
+            echo "Added keyword '$new_keyword' to ${image_file##*/}"
+        else
+            echo "Failed to add keyword '$new_keyword' to ${image_file##*/}"
+        fi
+    else
+        echo "Keyword '$new_keyword' already exists in ${image_file##*/}"
+    fi
+}
+
+# Main script
+
+# Parse command line options
+update_flag=false
+verbose_flag=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --update)
+            update_flag=true
+            shift
+            ;;
+        --verbose|-v)
+            verbose_flag=true
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Check if at least one file path is provided
+if [[ $# -eq 0 ]]; then
+    echo "Please provide path(s) to image file(s)."
+    exit 1
+fi
+
+# Get the directory of the script
+script_dir="${0:A:h}"
+
+# Try to find the configuration file
+if [[ -f "$script_dir/film_simulations.yaml" ]]; then
+    config_file="$script_dir/film_simulations.yaml"
+elif [[ -f "./film_simulations.yaml" ]]; then
+    config_file="./film_simulations.yaml"
+else
+    echo "Configuration file not found. Please ensure film_simulations.yaml is in the same directory as the script or in the current working directory."
+    exit 1
+fi
+
+# Process each file or wildcard argument
+if [[ $# -eq 1 && -f "$1" ]]; then
+    process_file "$1" "true" "$update_flag" "$verbose_flag"
+else
+    for arg in "$@"; do
+        # If it's a directory, process all JPG files in it
+        if [[ -d "$arg" ]]; then
+            for file in "$arg"/*.JPG "$arg"/*.jpg; do
+                [[ -f "$file" ]] && process_file "$file" "false" "$update_flag" "$verbose_flag"
+            done
+        # If it's a file, process it directly
+        elif [[ -f "$arg" ]]; then
+            process_file "$arg" "false" "$update_flag" "$verbose_flag"
+        # If it's a wildcard, expand it and process matching files
+        else
+            for file in $~arg; do
+                [[ -f "$file" ]] && process_file "$file" "false" "$update_flag" "$verbose_flag"
+            done
+        fi
+    done
+fi
